@@ -89,7 +89,8 @@ export function buildOpenApiSpec(serverOrigin = '') {
       { name: 'System', description: 'Service health and OpenAPI diagnostics' },
       { name: 'Services', description: 'Filterable catalog of API service records' },
       { name: 'Testing', description: 'Echo, latency simulation, and contract mismatch probes' },
-      { name: 'Auth', description: 'Bearer token and API key header verification' },
+      { name: 'Auth', description: 'OAuth 2.1 JWT and environment-backed API key verification' },
+      { name: 'OAuth 2.1', description: 'RFC 8414/9728 discovery, PKCE S256 token issuance, rotation, introspection, and revocation' },
     ],
     paths: {
       '/api/demo/health': {
@@ -416,12 +417,13 @@ export function buildOpenApiSpec(serverOrigin = '') {
         get: {
           tags: ['Auth'],
           operationId: 'checkAuth',
-          summary: 'Verify Bearer or API Key auth headers',
-          description: 'Tests how SpecProbe attaches security credentials. Provide either a Bearer token (`Authorization: Bearer demo-token`) or an `X-API-Key` header.',
-          security: [{ BearerAuth: [] }, { ApiKeyAuth: [] }],
+          summary: 'Verify OAuth 2.1 JWT or env API key',
+          description:
+            'Cryptographically verifies either an OAuth 2.1 Bearer JWT signed with OAUTH_SIGNING_SECRET or an X-API-Key matching process.env.API_KEY. Returns WWW-Authenticate with RFC 9728 resource_metadata on 401.',
+          security: [{ OAuth2AuthCodePKCE: ['read'] }, { OAuth2ClientCredentials: ['read'] }, { ApiKeyAuth: [] }],
           responses: {
             '200': {
-              description: 'Authentication header detected and verified',
+              description: 'Credential cryptographically verified',
               content: {
                 'application/json': {
                   schema: { $ref: '#/components/schemas/AuthCheckResponse' },
@@ -429,10 +431,170 @@ export function buildOpenApiSpec(serverOrigin = '') {
               },
             },
             '401': {
-              description: 'Missing or unrecognized authentication header',
+              description: 'Missing, invalid, expired, or revoked credential',
               content: {
                 'application/json': {
                   schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+          },
+        },
+      },
+      '/.well-known/oauth-authorization-server': {
+        get: {
+          tags: ['OAuth 2.1'],
+          operationId: 'getAuthorizationServerMetadata',
+          summary: 'OAuth 2.1 Authorization Server Metadata (RFC 8414)',
+          responses: {
+            '200': {
+              description: 'Authorization server discovery metadata',
+              content: {
+                'application/json': {
+                  schema: { type: 'object' },
+                },
+              },
+            },
+          },
+        },
+      },
+      '/.well-known/oauth-protected-resource': {
+        get: {
+          tags: ['OAuth 2.1'],
+          operationId: 'getProtectedResourceMetadata',
+          summary: 'OAuth 2.1 Protected Resource Metadata (RFC 9728)',
+          responses: {
+            '200': {
+              description: 'Protected resource metadata linking authorization_servers',
+              content: {
+                'application/json': {
+                  schema: { type: 'object' },
+                },
+              },
+            },
+          },
+        },
+      },
+      '/api/oauth/token': {
+        post: {
+          tags: ['OAuth 2.1'],
+          operationId: 'oauthToken',
+          summary: 'Exchange code+PKCE, client credentials, or refresh token',
+          description:
+            'Supports strictly OAuth 2.1 grant types: authorization_code (PKCE S256 required), client_credentials, and refresh_token (with rotation). Password grant is disabled.',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['grant_type'],
+                  properties: {
+                    grant_type: {
+                      type: 'string',
+                      enum: ['authorization_code', 'client_credentials', 'refresh_token'],
+                    },
+                    client_id: { type: 'string', example: 'speclab-demo-client' },
+                    client_secret: { type: 'string' },
+                    code: { type: 'string' },
+                    redirect_uri: { type: 'string', format: 'uri' },
+                    code_verifier: { type: 'string' },
+                    refresh_token: { type: 'string' },
+                    scope: { type: 'string', example: 'read write' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': {
+              description: 'Issued OAuth 2.1 token pair',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/OAuthTokenResponse' },
+                },
+              },
+            },
+            '400': {
+              description: 'OAuth grant or PKCE validation error',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/OAuthErrorResponse' },
+                },
+              },
+            },
+            '401': {
+              description: 'Client authentication failed',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/OAuthErrorResponse' },
+                },
+              },
+            },
+          },
+        },
+      },
+      '/api/oauth/introspect': {
+        post: {
+          tags: ['OAuth 2.1'],
+          operationId: 'oauthIntrospect',
+          summary: 'Introspect token status (RFC 7662)',
+          description: 'Authenticate with confidential client credentials (Basic/POST) or X-API-Key.',
+          security: [{ ApiKeyAuth: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['token'],
+                  properties: {
+                    token: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': {
+              description: 'Token active status and claims',
+              content: {
+                'application/json': {
+                  schema: { type: 'object', required: ['active'], properties: { active: { type: 'boolean' } } },
+                },
+              },
+            },
+            '401': {
+              description: 'Client authentication required',
+            },
+          },
+        },
+      },
+      '/api/oauth/revoke': {
+        post: {
+          tags: ['OAuth 2.1'],
+          operationId: 'oauthRevoke',
+          summary: 'Revoke access or refresh token (RFC 7009)',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['token'],
+                  properties: {
+                    token: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': {
+              description: 'Revocation acknowledged',
+              content: {
+                'application/json': {
+                  schema: { type: 'object', required: ['revoked'], properties: { revoked: { type: 'boolean' } } },
                 },
               },
             },
@@ -461,17 +623,46 @@ export function buildOpenApiSpec(serverOrigin = '') {
     },
     components: {
       securitySchemes: {
+        OAuth2AuthCodePKCE: {
+          type: 'oauth2',
+          description: 'OAuth 2.1 Authorization Code + mandatory PKCE (S256). Use public client_id from OAUTH_PUBLIC_CLIENT_IDS.',
+          flows: {
+            authorizationCode: {
+              authorizationUrl: `${serverOrigin || ''}/api/oauth/authorize`,
+              tokenUrl: `${serverOrigin || ''}/api/oauth/token`,
+              refreshUrl: `${serverOrigin || ''}/api/oauth/token`,
+              scopes: {
+                read: 'Read demo API resources',
+                write: 'Submit write echo requests',
+                'demo:admin': 'Administrative demo scope',
+              },
+            },
+          },
+        },
+        OAuth2ClientCredentials: {
+          type: 'oauth2',
+          description: 'OAuth 2.1 Client Credentials grant using OAUTH_CLIENT_ID and OAUTH_CLIENT_SECRET.',
+          flows: {
+            clientCredentials: {
+              tokenUrl: `${serverOrigin || ''}/api/oauth/token`,
+              scopes: {
+                read: 'Read demo API resources',
+                write: 'Submit write echo requests',
+              },
+            },
+          },
+        },
         BearerAuth: {
           type: 'http',
           scheme: 'bearer',
           bearerFormat: 'JWT',
-          description: 'Send any non-empty token such as `demo-token-123` to pass the demo auth check.',
+          description: 'Signed HS256 OAuth 2.1 JWT issued by /api/oauth/token.',
         },
         ApiKeyAuth: {
           type: 'apiKey',
           in: 'header',
           name: 'X-API-Key',
-          description: 'Send any non-empty key such as `sk_demo_42` in the X-API-Key header.',
+          description: 'Verified against the API_KEY environment variable.',
         },
       },
       schemas: {
@@ -636,10 +827,33 @@ export function buildOpenApiSpec(serverOrigin = '') {
           required: ['authenticated', 'scheme', 'headerUsed', 'tokenPreview', 'checkedAt'],
           properties: {
             authenticated: { type: 'boolean', enum: [true] },
-            scheme: { type: 'string', enum: ['Bearer', 'ApiKey'] },
+            scheme: { type: 'string', enum: ['OAuth2.1-Bearer-JWT', 'ApiKey'] },
             headerUsed: { type: 'string' },
             tokenPreview: { type: 'string' },
+            subject: { type: 'string' },
+            clientId: { type: 'string' },
+            scope: { type: 'string' },
+            expiresAt: { type: 'string', format: 'date-time' },
             checkedAt: { type: 'string', format: 'date-time' },
+          },
+        },
+        OAuthTokenResponse: {
+          type: 'object',
+          required: ['access_token', 'token_type', 'expires_in', 'scope'],
+          properties: {
+            access_token: { type: 'string' },
+            token_type: { type: 'string', enum: ['Bearer'] },
+            expires_in: { type: 'integer' },
+            scope: { type: 'string' },
+            refresh_token: { type: 'string' },
+          },
+        },
+        OAuthErrorResponse: {
+          type: 'object',
+          required: ['error'],
+          properties: {
+            error: { type: 'string' },
+            error_description: { type: 'string' },
           },
         },
         ContractTarget: {

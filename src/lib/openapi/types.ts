@@ -178,14 +178,29 @@ export interface SchemaValidationResult {
   summary: string;
 }
 
+export interface OAuth2Config {
+  grantType: 'authorization_code' | 'client_credentials';
+  authUrl: string;
+  tokenUrl: string;
+  revokeUrl: string;
+  introspectUrl: string;
+  clientId: string;
+  clientSecret: string;
+  scope: string;
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number | null;
+}
+
 export interface AuthConfig {
-  mode: 'none' | 'bearer' | 'apiKey' | 'basic';
+  mode: 'none' | 'bearer' | 'apiKey' | 'basic' | 'oauth2';
   bearerToken: string;
   apiKeyName: string;
   apiKeyValue: string;
   apiKeyIn: 'header' | 'query';
   basicUser: string;
   basicPass: string;
+  oauth2: OAuth2Config;
 }
 
 export interface KeyValueRow {

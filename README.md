@@ -1,36 +1,42 @@
 # SpecProbe — OpenAPI 3.0 & 3.1 Test Studio
 
-Interactive OpenAPI test website built with React, Vite, TypeScript, and Vercel Serverless Functions.
+Interactive OpenAPI test website built with React, Vite, TypeScript, and Vercel Serverless Functions — featuring built-in **OAuth 2.1** (mandatory PKCE `S256`, Client Credentials, refresh rotation, RFC 8414/9728 discovery) configured via environment variables.
 
-## Features
+## Environment Variables (`.env.example`)
 
-- **Multi-format Spec Loading**: Load OpenAPI 3.1, OpenAPI 3.0, or Swagger 2.0 (auto-converted) via URL, file upload (`.json`/`.yaml`/`.yml`), live raw editor, or built-in presets.
-- **Built-in Live Demo API (`/api/demo/*`)**:
-  - `GET /api/openapi.json` — Live OpenAPI 3.1.0 specification served from this deployment.
-  - `GET /api/demo/health` — Runtime health and region info.
-  - `GET / POST /api/demo/items` — Filterable sample service catalog & stateless payload validator/echo.
-  - `GET / PUT / DELETE /api/demo/items/:id` — Single item lookup, update echo, and delete echo.
-  - `GET / POST /api/demo/echo` — Mirrors method, query, safe headers, body, and supports `?status=` & `?delay=`.
-  - `GET /api/demo/auth-check` — Verifies Bearer tokens and `X-API-Key` headers.
-  - `GET /api/demo/mismatch` — Deliberately drifts from its declared schema so you can see contract validation errors immediately.
-- **SSRF-protected CORS Proxy (`POST /api/proxy`)**: Forward requests to external public HTTP/HTTPS APIs and specs without browser CORS failures. Blocks private, loopback, link-local, metadata, and IPv6 local addresses.
-- **Contract Validation & Spec Linter**: Validates responses and request bodies against OpenAPI JSON Schemas (including `$ref`, `enum`, `format`, `pattern`, `additionalProperties`, `allOf`/`oneOf`/`anyOf`).
-- **Developer Workbench**: Live code snippets (`cURL`, JS `fetch`, Python `requests`, `HTTPie`), custom assertions, syntax-highlighted JSON viewer, request history in `localStorage`, schema browser, and light/dark theme.
+Configure these in **Vercel Project Settings → Environment Variables** (or copy `.env.example` to `.env` for local dev):
 
-## Local Development
+| Variable | Purpose |
+| --- | --- |
+| `OAUTH_SIGNING_SECRET` | HMAC-SHA256 secret used to sign OAuth 2.1 JWT access/refresh tokens and auth codes |
+| `OAUTH_CLIENT_ID` | Confidential client ID for `client_credentials` & token introspection |
+| `OAUTH_CLIENT_SECRET` | Confidential client secret (server-side only; never commit or embed in frontend) |
+| `OAUTH_PUBLIC_CLIENT_IDS` | Comma-separated public PKCE SPA client IDs (default: `speclab-spa`) |
+| `OAUTH_REDIRECT_URIS` | Comma-separated **exact** redirect URI allowlist (no wildcards per OAuth 2.1) |
+| `OAUTH_DEMO_PASSCODE` | Passcode verified on the `/api/oauth/authorize` consent screen |
+| `API_KEY` | Secret API key verified against `X-API-Key` on `/api/demo/auth-check` & `/api/oauth/introspect` |
+
+## OAuth 2.1 & API Endpoints
+
+- `GET /.well-known/oauth-authorization-server` — RFC 8414 metadata
+- `GET /.well-known/oauth-protected-resource` — RFC 9728 metadata
+- `GET / POST /api/oauth/authorize` — Authorization Code + mandatory PKCE (`S256` only; implicit disabled)
+- `POST /api/oauth/token` — `authorization_code` (PKCE S256), `client_credentials`, `refresh_token` (rotation; `password` grant disabled)
+- `POST /api/oauth/introspect` — RFC 7662 token introspection (confidential client auth or `X-API-Key`)
+- `POST /api/oauth/revoke` — RFC 7009 token revocation
+- `GET /api/demo/auth-check` — Cryptographically verifies OAuth 2.1 Bearer JWT or env `API_KEY`
+- `GET /api/openapi.json` — Live OpenAPI 3.1.0 spec
+- `GET /api/demo/health`, `/api/demo/items`, `/api/demo/items/:id`, `/api/demo/echo`, `/api/demo/mismatch`
+- `POST /api/proxy` — SSRF-protected CORS proxy
+
+> **Stateless serverless note:** Replay/revocation tracking (`jti` sets) uses a bounded in-memory cache per warm instance. For strict multi-instance single-use replay/revocation enforcement, back it with a shared store such as Redis or Supabase.
+
+## Local Development, Test & Build
 
 ```bash
+cp .env.example .env
 npm install
-npm run dev
-```
-
-## Build & Test
-
-```bash
 npm test
 npm run build
+npm run dev
 ```
-
-## Deploy to Vercel
-
-Deploy directly with Vercel using `vercel.json` (framework: `vite`, outputDirectory: `dist`). All handlers under `api/` are served automatically as Vercel Serverless Functions.

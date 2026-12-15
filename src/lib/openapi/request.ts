@@ -55,6 +55,8 @@ export function buildRequestHeaders(
 
   if (auth.mode === 'bearer' && auth.bearerToken.trim()) {
     headers['Authorization'] = `Bearer ${auth.bearerToken.trim()}`;
+  } else if (auth.mode === 'oauth2' && auth.oauth2.accessToken.trim()) {
+    headers['Authorization'] = `Bearer ${auth.oauth2.accessToken.trim()}`;
   } else if (auth.mode === 'apiKey' && auth.apiKeyIn === 'header' && auth.apiKeyName.trim() && auth.apiKeyValue) {
     headers[auth.apiKeyName.trim()] = auth.apiKeyValue;
   } else if (auth.mode === 'basic' && (auth.basicUser || auth.basicPass)) {

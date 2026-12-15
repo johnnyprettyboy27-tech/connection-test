@@ -4,13 +4,24 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  KeyRound,
   Loader2,
   Play,
   Plus,
+  RefreshCw,
+  ShieldCheck,
   Sparkles,
   Trash2,
 } from 'lucide-react';
 import { resolveRef } from '../lib/openapi/parser';
+import {
+  decodeJwtClaims,
+  deriveCodeChallengeS256,
+  generateCodeVerifier,
+  generateState,
+  OAUTH_PENDING_KEY,
+  type PendingOAuthSession,
+} from '../lib/openapi/pkce';
 import { generateSampleFromSchema } from '../lib/openapi/sample';
 import {
   generateCurl,
@@ -57,6 +68,7 @@ interface RequestPaneProps {
   onChangeUseProxy: (v: boolean) => void;
   onSend: () => void;
   sending: boolean;
+  onNotify: (kind: 'error' | 'info' | 'ok', text: string) => void;
 }
 
 function ParamControl({
@@ -145,10 +157,13 @@ export function RequestPane({
   onChangeUseProxy,
   onSend,
   sending,
+  onNotify,
 }: RequestPaneProps) {
   const [tab, setTab] = useState<ReqTab>('params');
   const [codeLang, setCodeLang] = useState<CodeLang>('curl');
   const [copiedCode, setCopiedCode] = useState(false);
+  const [oauthBusy, setOauthBusy] = useState(false);
+  const [oauthResult, setOauthResult] = useState<string | null>(null);
 
   const pathParams = endpoint.parameters.filter((p) => p.in === 'path');
   const queryParams = endpoint.parameters.filter((p) => p.in === 'query');
@@ -164,8 +179,7 @@ export function RequestPane({
   const jsonBodyMedia =
     endpoint.requestBody?.content?.['application/json'] ||
     (endpoint.requestBody?.content ? Object.values(endpoint.requestBody.content)[0] : undefined);
-  const hasBodySupport =
-    endpoint.method !== 'get' && endpoint.method !== 'head' && (Boolean(endpoint.requestBody) || true);
+  const hasBodySupport = endpoint.method !== 'get' && endpoint.method !== 'head';
 
   const requestBodyCheck = useMemo(() => {
     if (!bodyText.trim() || endpoint.method === 'get' || endpoint.method === 'head') {
@@ -194,6 +208,11 @@ export function RequestPane({
     return generateHttpieSnippet(endpoint.method, computedUrl, computedHeaders, bodyText);
   }, [codeLang, endpoint.method, computedUrl, computedHeaders, bodyText]);
 
+  const decodedAccessClaims = useMemo(
+    () => decodeJwtClaims(auth.oauth2.accessToken),
+    [auth.oauth2.accessToken]
+  );
+
   const handleGenerateBody = () => {
     if (!jsonBodyMedia) return;
     if (jsonBodyMedia.example !== undefined) {
@@ -210,7 +229,7 @@ export function RequestPane({
     try {
       onChangeBodyText(JSON.stringify(JSON.parse(bodyText), null, 2));
     } catch {
-      // Leave invalid text as-is; inline error already warns the user
+      // Inline validation already shows syntax error
     }
   };
 
@@ -235,9 +254,194 @@ export function RequestPane({
     onChangeHeaderRows(headerRows.filter((row) => row.id !== id));
   };
 
+  const updateOAuth2 = (patch: Partial<AuthConfig['oauth2']>) => {
+    onChangeAuth({ ...auth, mode: 'oauth2', oauth2: { ...auth.oauth2, ...patch } });
+  };
+
+  const resolveEndpointUrl = (raw: string) => {
+    if (raw.startsWith('/')) return `${window.location.origin}${raw}`;
+    return raw;
+  };
+
+  const callOAuthPost = async (rawUrl: string, params: Record<string, string>, extraHeaders: Record<string, string> = {}) => {
+    const targetUrl = resolveEndpointUrl(rawUrl);
+    const bodyStr = new URLSearchParams(params).toString();
+    const isCrossOrigin = !targetUrl.startsWith(window.location.origin);
+    if (isCrossOrigin) {
+      const proxyRes = await fetch('/api/proxy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: targetUrl,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...extraHeaders },
+          body: bodyStr,
+        }),
+      });
+      const wrapped = await proxyRes.json();
+      const data = wrapped.body ? JSON.parse(wrapped.body) : {};
+      return { ok: wrapped.status >= 200 && wrapped.status < 300, status: wrapped.status, data };
+    }
+    const res = await fetch(targetUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...extraHeaders },
+      body: bodyStr,
+    });
+    const data = await res.json();
+    return { ok: res.ok, status: res.status, data };
+  };
+
+  const handleStartPkce = async () => {
+    const o = auth.oauth2;
+    if (!o.clientId.trim()) {
+      onNotify('error', 'Enter a public client_id (default: speclab-spa) before starting PKCE.');
+      return;
+    }
+    setOauthBusy(true);
+    try {
+      const verifier = generateCodeVerifier();
+      const challenge = await deriveCodeChallengeS256(verifier);
+      const state = generateState();
+      const redirectUri = `${window.location.origin}/oauth/callback`;
+      const pending: PendingOAuthSession = {
+        state,
+        codeVerifier: verifier,
+        clientId: o.clientId.trim(),
+        redirectUri,
+        tokenUrl: o.tokenUrl.trim() || '/api/oauth/token',
+        authUrl: o.authUrl.trim() || '/api/oauth/authorize',
+        revokeUrl: o.revokeUrl.trim() || '/api/oauth/revoke',
+        introspectUrl: o.introspectUrl.trim() || '/api/oauth/introspect',
+        scope: o.scope.trim() || 'read',
+      };
+      sessionStorage.setItem(OAUTH_PENDING_KEY, JSON.stringify(pending));
+      const url = new URL(resolveEndpointUrl(pending.authUrl));
+      url.searchParams.set('response_type', 'code');
+      url.searchParams.set('client_id', pending.clientId);
+      url.searchParams.set('redirect_uri', redirectUri);
+      url.searchParams.set('scope', pending.scope);
+      url.searchParams.set('state', state);
+      url.searchParams.set('code_challenge', challenge);
+      url.searchParams.set('code_challenge_method', 'S256');
+      window.location.assign(url.toString());
+    } catch (err) {
+      setOauthBusy(false);
+      onNotify('error', err instanceof Error ? err.message : 'Failed to start PKCE flow.');
+    }
+  };
+
+  const handleClientCredentials = async () => {
+    const o = auth.oauth2;
+    setOauthBusy(true);
+    setOauthResult(null);
+    try {
+      const res = await callOAuthPost(o.tokenUrl || '/api/oauth/token', {
+        grant_type: 'client_credentials',
+        client_id: o.clientId.trim(),
+        client_secret: o.clientSecret,
+        scope: o.scope.trim() || 'read write',
+      });
+      if (!res.ok) {
+        throw new Error(res.data?.error_description || res.data?.error || `HTTP ${res.status}`);
+      }
+      updateOAuth2({
+        accessToken: res.data.access_token || '',
+        refreshToken: res.data.refresh_token || '',
+        expiresAt: res.data.expires_in ? Date.now() + Number(res.data.expires_in) * 1000 : null,
+      });
+      setOauthResult(`Issued access_token (${res.data.expires_in || '?'}s TTL, scope: ${res.data.scope || 'default'}).`);
+      onNotify('ok', 'OAuth 2.1 access token fetched via client_credentials.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Token request failed.');
+    } finally {
+      setOauthBusy(false);
+    }
+  };
+
+  const handleRefreshToken = async () => {
+    const o = auth.oauth2;
+    if (!o.refreshToken) return;
+    setOauthBusy(true);
+    setOauthResult(null);
+    try {
+      const params: Record<string, string> = {
+        grant_type: 'refresh_token',
+        refresh_token: o.refreshToken,
+        client_id: o.clientId.trim(),
+      };
+      if (o.clientSecret) params.client_secret = o.clientSecret;
+      const res = await callOAuthPost(o.tokenUrl || '/api/oauth/token', params);
+      if (!res.ok) {
+        throw new Error(res.data?.error_description || res.data?.error || `HTTP ${res.status}`);
+      }
+      updateOAuth2({
+        accessToken: res.data.access_token || '',
+        refreshToken: res.data.refresh_token || o.refreshToken,
+        expiresAt: res.data.expires_in ? Date.now() + Number(res.data.expires_in) * 1000 : null,
+      });
+      setOauthResult('Rotated access_token and refresh_token.');
+      onNotify('ok', 'OAuth 2.1 tokens rotated.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Refresh failed.');
+    } finally {
+      setOauthBusy(false);
+    }
+  };
+
+  const handleIntrospect = async () => {
+    const o = auth.oauth2;
+    if (!o.accessToken) return;
+    setOauthBusy(true);
+    try {
+      const params: Record<string, string> = { token: o.accessToken };
+      if (o.clientId && o.clientSecret) {
+        params.client_id = o.clientId;
+        params.client_secret = o.clientSecret;
+      }
+      const extra: Record<string, string> = {};
+      if (auth.apiKeyValue.trim()) extra['X-API-Key'] = auth.apiKeyValue.trim();
+      const res = await callOAuthPost(o.introspectUrl || '/api/oauth/introspect', params, extra);
+      setOauthResult(JSON.stringify(res.data, null, 2));
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Introspection failed.');
+    } finally {
+      setOauthBusy(false);
+    }
+  };
+
+  const handleRevoke = async () => {
+    const o = auth.oauth2;
+    if (!o.accessToken) return;
+    setOauthBusy(true);
+    try {
+      await callOAuthPost(o.revokeUrl || '/api/oauth/revoke', { token: o.accessToken });
+      updateOAuth2({ accessToken: '', refreshToken: '', expiresAt: null });
+      setOauthResult('Token revoked and cleared from session.');
+      onNotify('info', 'OAuth 2.1 token revoked.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Revocation failed.');
+    } finally {
+      setOauthBusy(false);
+    }
+  };
+
+  const handleDiscover = async () => {
+    setOauthBusy(true);
+    try {
+      const res = await fetch('/.well-known/oauth-authorization-server');
+      const data = await res.json();
+      setOauthResult(JSON.stringify(data, null, 2));
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Metadata discovery failed.');
+    } finally {
+      setOauthBusy(false);
+    }
+  };
+
   const hasAuthRequired = Boolean(endpoint.security && endpoint.security.length > 0);
   const authConfigured =
     (auth.mode === 'bearer' && auth.bearerToken.trim().length > 0) ||
+    (auth.mode === 'oauth2' && auth.oauth2.accessToken.trim().length > 0) ||
     (auth.mode === 'apiKey' && auth.apiKeyValue.trim().length > 0) ||
     (auth.mode === 'basic' && (auth.basicUser || auth.basicPass));
 
@@ -356,7 +560,11 @@ export function RequestPane({
           onClick={() => setTab('auth')}
         >
           Auth
-          {authConfigured && <span className="tab-count" style={{ background: 'var(--ok-bg)', color: 'var(--ok-text)' }}>on</span>}
+          {authConfigured && (
+            <span className="tab-count" style={{ background: 'var(--ok-bg)', color: 'var(--ok-text)' }}>
+              on
+            </span>
+          )}
         </button>
         {hasBodySupport && (
           <button
@@ -478,7 +686,7 @@ export function RequestPane({
               Authentication Method
             </h3>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 14 }}>
-              {(['none', 'bearer', 'apiKey', 'basic'] as const).map((mode) => (
+              {(['none', 'oauth2', 'bearer', 'apiKey', 'basic'] as const).map((mode) => (
                 <button
                   key={mode}
                   type="button"
@@ -487,14 +695,189 @@ export function RequestPane({
                 >
                   {mode === 'none'
                     ? 'None'
-                    : mode === 'bearer'
-                      ? 'Bearer Token'
-                      : mode === 'apiKey'
-                        ? 'API Key'
-                        : 'Basic Auth'}
+                    : mode === 'oauth2'
+                      ? 'OAuth 2.1'
+                      : mode === 'bearer'
+                        ? 'Bearer Token'
+                        : mode === 'apiKey'
+                          ? 'API Key'
+                          : 'Basic Auth'}
                 </button>
               ))}
             </div>
+
+            {auth.mode === 'oauth2' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${auth.oauth2.grantType === 'authorization_code' ? 'btn-primary' : ''}`}
+                    onClick={() =>
+                      updateOAuth2({
+                        grantType: 'authorization_code',
+                        clientId:
+                          auth.oauth2.clientId === 'speclab-demo-client' ? 'speclab-spa' : auth.oauth2.clientId,
+                      })
+                    }
+                  >
+                    Auth Code + PKCE (S256)
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${auth.oauth2.grantType === 'client_credentials' ? 'btn-primary' : ''}`}
+                    onClick={() =>
+                      updateOAuth2({
+                        grantType: 'client_credentials',
+                        clientId:
+                          auth.oauth2.clientId === 'speclab-spa' ? 'speclab-demo-client' : auth.oauth2.clientId,
+                      })
+                    }
+                  >
+                    Client Credentials
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={handleDiscover} disabled={oauthBusy}>
+                    Discovery JSON
+                  </button>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <div>
+                    <label className="param-meta" htmlFor="oauth-client-id">
+                      Client ID
+                    </label>
+                    <input
+                      id="oauth-client-id"
+                      type="text"
+                      className="field-input mono"
+                      value={auth.oauth2.clientId}
+                      onChange={(e) => updateOAuth2({ clientId: e.target.value })}
+                      placeholder={auth.oauth2.grantType === 'authorization_code' ? 'speclab-spa' : 'speclab-demo-client'}
+                    />
+                  </div>
+                  <div>
+                    <label className="param-meta" htmlFor="oauth-scope">
+                      Scopes (space-separated)
+                    </label>
+                    <input
+                      id="oauth-scope"
+                      type="text"
+                      className="field-input mono"
+                      value={auth.oauth2.scope}
+                      onChange={(e) => updateOAuth2({ scope: e.target.value })}
+                      placeholder="read write"
+                    />
+                  </div>
+                </div>
+
+                {auth.oauth2.grantType === 'client_credentials' && (
+                  <div>
+                    <label className="param-meta" htmlFor="oauth-client-secret">
+                      Client Secret (OAUTH_CLIENT_SECRET — kept in memory only, never saved to localStorage)
+                    </label>
+                    <input
+                      id="oauth-client-secret"
+                      type="password"
+                      className="field-input mono"
+                      value={auth.oauth2.clientSecret}
+                      onChange={(e) => updateOAuth2({ clientSecret: e.target.value })}
+                      placeholder="Paste OAUTH_CLIENT_SECRET from Vercel env"
+                    />
+                  </div>
+                )}
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <div>
+                    <label className="param-meta" htmlFor="oauth-auth-url">
+                      Authorization Endpoint
+                    </label>
+                    <input
+                      id="oauth-auth-url"
+                      type="text"
+                      className="field-input mono"
+                      value={auth.oauth2.authUrl}
+                      onChange={(e) => updateOAuth2({ authUrl: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className="param-meta" htmlFor="oauth-token-url">
+                      Token Endpoint
+                    </label>
+                    <input
+                      id="oauth-token-url"
+                      type="text"
+                      className="field-input mono"
+                      value={auth.oauth2.tokenUrl}
+                      onChange={(e) => updateOAuth2({ tokenUrl: e.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {auth.oauth2.grantType === 'authorization_code' ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => void handleStartPkce()}
+                      disabled={oauthBusy}
+                    >
+                      {oauthBusy ? <Loader2 size={14} className="spin" /> : <KeyRound size={14} />}
+                      Authorize (PKCE S256)
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => void handleClientCredentials()}
+                      disabled={oauthBusy || !auth.oauth2.clientId || !auth.oauth2.clientSecret}
+                    >
+                      {oauthBusy ? <Loader2 size={14} className="spin" /> : <KeyRound size={14} />}
+                      Fetch Token
+                    </button>
+                  )}
+
+                  {auth.oauth2.refreshToken && (
+                    <button type="button" className="btn" onClick={() => void handleRefreshToken()} disabled={oauthBusy}>
+                      <RefreshCw size={13} /> Rotate / Refresh
+                    </button>
+                  )}
+                  {auth.oauth2.accessToken && (
+                    <>
+                      <button type="button" className="btn" onClick={() => void handleIntrospect()} disabled={oauthBusy}>
+                        Introspect
+                      </button>
+                      <button type="button" className="btn" onClick={() => void handleRevoke()} disabled={oauthBusy}>
+                        Revoke
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {auth.oauth2.accessToken && (
+                  <div className="card-box" style={{ padding: 12, marginBottom: 0, background: 'var(--ok-bg)', borderColor: 'var(--ok-border)' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6, color: 'var(--ok-text)', fontWeight: 600, fontSize: 12.5 }}>
+                      <ShieldCheck size={14} /> Active OAuth 2.1 Bearer JWT attached to requests
+                    </div>
+                    {decodedAccessClaims && (
+                      <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-primary)', lineHeight: 1.55 }}>
+                        sub: {String(decodedAccessClaims.sub ?? '—')} · client_id: {String(decodedAccessClaims.client_id ?? '—')} · scope: {String(decodedAccessClaims.scope ?? '—')}
+                        <br />
+                        exp: {typeof decodedAccessClaims.exp === 'number' ? new Date(decodedAccessClaims.exp * 1000).toLocaleString() : '—'}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {oauthResult && (
+                  <div className="json-viewer">
+                    <pre className="json-pre" style={{ maxHeight: 180 }}>{oauthResult}</pre>
+                  </div>
+                )}
+
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                  OAuth 2.1 enforced: PKCE <code>S256</code> mandatory, implicit &amp; password grants disabled, exact redirect URI matching (<code>{window.location.origin}/oauth/callback</code>).
+                </div>
+              </div>
+            )}
 
             {auth.mode === 'bearer' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -507,7 +890,7 @@ export function RequestPane({
                   className="field-input mono"
                   value={auth.bearerToken}
                   onChange={(e) => onChangeAuth({ ...auth, bearerToken: e.target.value })}
-                  placeholder="demo-token-123"
+                  placeholder="Paste signed OAuth 2.1 JWT"
                 />
               </div>
             )}
@@ -516,16 +899,16 @@ export function RequestPane({
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 110px', gap: 8 }}>
                 <div style={{ gridColumn: '1 / -1' }}>
                   <label className="param-name" htmlFor="apikey-value-input">
-                    API Key Value
+                    API Key Value (verified against env API_KEY)
                   </label>
                   <input
                     id="apikey-value-input"
-                    type="text"
+                    type="password"
                     className="field-input mono"
                     style={{ marginTop: 4 }}
                     value={auth.apiKeyValue}
                     onChange={(e) => onChangeAuth({ ...auth, apiKeyValue: e.target.value })}
-                    placeholder="sk_demo_42"
+                    placeholder="Paste API_KEY from Vercel env"
                   />
                 </div>
                 <div>

@@ -23,6 +23,39 @@ export function getPathname(req) {
   return url.pathname;
 }
 
+export function getOrigin(req) {
+  const protoHeader = req.headers?.['x-forwarded-proto'];
+  const hostHeader = req.headers?.['x-forwarded-host'] || req.headers?.host || '';
+  const host = typeof hostHeader === 'string' ? hostHeader.split(',')[0].trim() : '';
+  if (!host) return '';
+  let proto;
+  if (typeof protoHeader === 'string' && protoHeader.trim()) {
+    proto = protoHeader.split(',')[0].trim();
+  } else if (req.socket?.encrypted) {
+    proto = 'https';
+  } else if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host)) {
+    proto = 'http';
+  } else {
+    proto = 'https';
+  }
+  const safeProto = proto === 'http' || proto === 'https' ? proto : 'https';
+  return `${safeProto}://${host}`;
+}
+
+export function parseCookies(req) {
+  const raw = req.headers?.cookie;
+  const out = {};
+  if (typeof raw !== 'string' || !raw) return out;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    if (key) out[key] = decodeURIComponent(val);
+  }
+  return out;
+}
+
 export function setCorsHeaders(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
@@ -30,7 +63,7 @@ export function setCorsHeaders(res) {
     'Access-Control-Allow-Headers',
     'Content-Type, Authorization, X-API-Key, X-Request-ID'
   );
-  res.setHeader('Access-Control-Expose-Headers', 'X-Request-ID, X-Demo-Mode');
+  res.setHeader('Access-Control-Expose-Headers', 'X-Request-ID, X-Demo-Mode, WWW-Authenticate');
 }
 
 export function sendJson(res, status, data, extraHeaders = {}) {
@@ -41,6 +74,22 @@ export function sendJson(res, status, data, extraHeaders = {}) {
     res.setHeader(key, value);
   }
   res.end(JSON.stringify(data, null, 2));
+}
+
+export function sendHtml(res, status, html, extraHeaders = {}) {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+  );
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  for (const [key, value] of Object.entries(extraHeaders)) {
+    res.setHeader(key, value);
+  }
+  res.end(html);
 }
 
 export function handlePreflight(req, res) {
@@ -99,6 +148,40 @@ export async function readJsonBody(req, maxBytes = 1024 * 1024) {
   } catch {
     return { ok: false, error: 'Invalid JSON payload', raw };
   }
+}
+
+export async function readFormOrJsonBody(req, maxBytes = 256 * 1024) {
+  // Vercel parses application/x-www-form-urlencoded into req.body object automatically
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+    return { ok: true, value: req.body };
+  }
+  const contentType = String(req.headers?.['content-type'] || '').toLowerCase();
+  const raw = await readRawBody(req, maxBytes);
+  if (!raw.trim()) return { ok: true, value: {} };
+
+  if (contentType.includes('application/x-www-form-urlencoded')) {
+    const params = new URLSearchParams(raw);
+    const out = {};
+    for (const [k, v] of params.entries()) out[k] = v;
+    return { ok: true, value: out };
+  }
+
+  if (contentType.includes('application/json') || raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? { ok: true, value: parsed }
+        : { ok: false, error: 'Expected JSON object body.' };
+    } catch {
+      return { ok: false, error: 'Invalid JSON payload.' };
+    }
+  }
+
+  // Fallback: attempt form-urlencoded parsing
+  const params = new URLSearchParams(raw);
+  const out = {};
+  for (const [k, v] of params.entries()) out[k] = v;
+  return { ok: true, value: out };
 }
 
 export function randomId(prefix = 'req') {

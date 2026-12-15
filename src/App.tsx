@@ -10,6 +10,7 @@ import { SpecOverview } from './components/SpecOverview';
 import { TopBar } from './components/TopBar';
 import { SPEC_PRESETS } from './data/presets';
 import { parseOpenApiSpec } from './lib/openapi/parser';
+import { OAUTH_PENDING_KEY, type PendingOAuthSession } from './lib/openapi/pkce';
 import {
   buildRequestHeaders,
   buildRequestUrl,
@@ -38,6 +39,19 @@ const DEFAULT_AUTH: AuthConfig = {
   apiKeyIn: 'header',
   basicUser: '',
   basicPass: '',
+  oauth2: {
+    grantType: 'authorization_code',
+    authUrl: '/api/oauth/authorize',
+    tokenUrl: '/api/oauth/token',
+    revokeUrl: '/api/oauth/revoke',
+    introspectUrl: '/api/oauth/introspect',
+    clientId: 'speclab-spa',
+    clientSecret: '',
+    scope: 'read write',
+    accessToken: '',
+    refreshToken: '',
+    expiresAt: null,
+  },
 };
 
 function initialEndpointDefaults(spec: ParsedSpec, ep: EndpointItem) {
@@ -171,7 +185,7 @@ export function App() {
     setResponse(null);
   }, []);
 
-  // Initialize first endpoint fields on initial load
+  // Initialize first endpoint fields and complete OAuth 2.1 PKCE callback if returning from /oauth/callback
   useEffect(() => {
     if (spec.endpoints[0]) {
       const defaults = initialEndpointDefaults(spec, spec.endpoints[0]);
@@ -179,6 +193,107 @@ export function App() {
       setQueryValues(defaults.queryValues);
       setHeaderRows(defaults.headerRows);
       setBodyText(defaults.bodyText);
+    }
+
+    if (window.location.pathname === '/oauth/callback') {
+      const params = new URLSearchParams(window.location.search);
+      const code = params.get('code');
+      const state = params.get('state');
+      const error = params.get('error');
+      const errorDesc = params.get('error_description');
+      const rawPending = sessionStorage.getItem(OAUTH_PENDING_KEY);
+      sessionStorage.removeItem(OAUTH_PENDING_KEY);
+      window.history.replaceState({}, '', '/');
+
+      if (error) {
+        setBanner({ kind: 'error', text: `OAuth 2.1 authorization error: ${errorDesc || error}` });
+        return;
+      }
+      if (!code || !rawPending) {
+        setBanner({ kind: 'error', text: 'OAuth 2.1 callback missing authorization code or PKCE session.' });
+        return;
+      }
+      try {
+        const pending = JSON.parse(rawPending) as PendingOAuthSession;
+        if (pending.state !== state) {
+          setBanner({ kind: 'error', text: 'OAuth 2.1 state mismatch (possible CSRF). Flow aborted.' });
+          return;
+        }
+        const tokenTarget = pending.tokenUrl.startsWith('/')
+          ? `${window.location.origin}${pending.tokenUrl}`
+          : pending.tokenUrl;
+        const bodyParams = new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: pending.redirectUri,
+          client_id: pending.clientId,
+          code_verifier: pending.codeVerifier,
+        }).toString();
+
+        void (async () => {
+          try {
+            const isExternal = !tokenTarget.startsWith(window.location.origin);
+            let ok = false;
+            let data: Record<string, unknown> = {};
+            if (isExternal) {
+              const pr = await fetch('/api/proxy', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  url: tokenTarget,
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                  body: bodyParams,
+                }),
+              });
+              const wrapped = await pr.json();
+              ok = wrapped.status >= 200 && wrapped.status < 300;
+              data = wrapped.body ? (JSON.parse(wrapped.body) as Record<string, unknown>) : {};
+            } else {
+              const tr = await fetch(tokenTarget, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: bodyParams,
+              });
+              ok = tr.ok;
+              data = (await tr.json()) as Record<string, unknown>;
+            }
+            if (!ok) {
+              throw new Error(String(data.error_description || data.error || 'Token exchange failed'));
+            }
+            setAuth((prev) => ({
+              ...prev,
+              mode: 'oauth2',
+              oauth2: {
+                ...prev.oauth2,
+                grantType: 'authorization_code',
+                clientId: pending.clientId,
+                authUrl: pending.authUrl,
+                tokenUrl: pending.tokenUrl,
+                revokeUrl: pending.revokeUrl,
+                introspectUrl: pending.introspectUrl,
+                scope: String(data.scope || pending.scope),
+                accessToken: String(data.access_token || ''),
+                refreshToken: String(data.refresh_token || ''),
+                expiresAt: data.expires_in ? Date.now() + Number(data.expires_in) * 1000 : null,
+              },
+            }));
+            const authCheckEp = spec.endpoints.find((e) => e.path === '/api/demo/auth-check');
+            if (authCheckEp) applyEndpointState(spec, authCheckEp);
+            setBanner({
+              kind: 'ok',
+              text: 'OAuth 2.1 PKCE (S256) authorized! Signed Bearer JWT is attached — try /api/demo/auth-check.',
+            });
+          } catch (err) {
+            setBanner({
+              kind: 'error',
+              text: err instanceof Error ? err.message : 'OAuth 2.1 token exchange failed.',
+            });
+          }
+        })();
+      } catch {
+        setBanner({ kind: 'error', text: 'Failed to read pending OAuth 2.1 PKCE session.' });
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -507,6 +622,7 @@ export function App() {
                 onChangeUseProxy={setUseProxy}
                 onSend={() => void handleSend()}
                 sending={sending}
+                onNotify={(kind, text) => setBanner({ kind, text })}
               />
             </div>
 

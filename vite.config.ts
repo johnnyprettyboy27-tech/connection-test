@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -9,6 +11,29 @@ import echoHandler from './api/demo/echo.js';
 import authCheckHandler from './api/demo/auth-check.js';
 import mismatchHandler from './api/demo/mismatch.js';
 import proxyHandler from './api/proxy.js';
+import oauthHandler from './api/oauth/[action].js';
+
+function loadLocalEnv() {
+  const envPath = path.resolve(process.cwd(), '.env');
+  if (!fs.existsSync(envPath)) return;
+  const content = fs.readFileSync(envPath, 'utf8');
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let val = trimmed.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (key && process.env[key] === undefined) {
+      process.env[key] = val;
+    }
+  }
+}
+
+loadLocalEnv();
 
 type ApiHandler = (
   req: IncomingMessage & { query?: Record<string, string> },
@@ -22,7 +47,8 @@ function createApiMiddleware() {
     next: () => void
   ) => {
     const rawUrl = req.url || '/';
-    if (!rawUrl.startsWith('/api/')) {
+    const isWellKnown = rawUrl.startsWith('/.well-known/oauth-');
+    if (!rawUrl.startsWith('/api/') && !isWellKnown) {
       next();
       return;
     }
@@ -38,6 +64,18 @@ function createApiMiddleware() {
     let handler: ApiHandler | null = null;
     if (pathname === '/api/openapi.json' || pathname === '/api/openapi') {
       handler = openapiHandler;
+    } else if (pathname === '/.well-known/oauth-authorization-server') {
+      req.query.action = 'authorization-server';
+      handler = oauthHandler;
+    } else if (pathname === '/.well-known/oauth-protected-resource') {
+      req.query.action = 'protected-resource';
+      handler = oauthHandler;
+    } else if (pathname.startsWith('/api/oauth/')) {
+      const action = decodeURIComponent(pathname.slice('/api/oauth/'.length));
+      if (action && !action.includes('/')) {
+        req.query.action = action;
+        handler = oauthHandler;
+      }
     } else if (pathname === '/api/demo/health') {
       handler = healthHandler;
     } else if (pathname === '/api/demo/items') {
